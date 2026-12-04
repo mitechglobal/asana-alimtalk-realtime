@@ -107,6 +107,14 @@ RECIPIENT_PHONES = [
 PRIORITY_FIELD_NAME = os.environ.get("PRIORITY_FIELD_NAME", "Priority")
 PRIORITY_HIGH_VALUE = os.environ.get("PRIORITY_HIGH_VALUE", "High")
 
+# [2026-12 추가] 임시 필터 — 저장소 Variables로 켜고 끔. 비워 두면 원래 동작과 같음.
+#  COMMENT_AUTHOR_GIDS : 콤마로 구분한 Asana 사용자 gid. 값이 있으면 이 사람들이 단 댓글만 알림.
+#  HIGH_PRIORITY_ALERTS: "false"면 High 우선순위 알림을 보내지 않음(기본 "true").
+COMMENT_AUTHOR_GIDS = {
+    g.strip() for g in os.environ.get("COMMENT_AUTHOR_GIDS", "").split(",") if g.strip()
+}
+HIGH_PRIORITY_ALERTS = os.environ.get("HIGH_PRIORITY_ALERTS", "true").strip().lower() != "false"
+
 # GitHub Actions(특히 public 저장소)처럼 실행 로그가 외부에 노출될 수 있는 환경에서는
 # 기본값(false)을 유지해서 태스크명·댓글내용·담당자·전화번호 같은 내부 정보가
 # 로그에 그대로 찍히지 않도록 합니다. 로컬 디버깅 시에만 "true"로 설정하세요.
@@ -191,7 +199,7 @@ def fetch_story(story_gid: str) -> dict:
     url = f"{ASANA_API_BASE}/stories/{story_gid}"
     params = {
         "opt_fields": (
-            "text,resource_subtype,created_by.name,created_at,"
+            "text,resource_subtype,created_by.name,created_by.gid,created_at,"
             "target.name,target.permalink_url,target.gid,"
             "custom_field.name,new_enum_value.name"
         )
@@ -280,8 +288,12 @@ def handle_story_event(event: dict) -> None:
     subtype = story.get("resource_subtype")
 
     if subtype == "comment_added":
+        if COMMENT_AUTHOR_GIDS:
+            return  # 지정 작성자 모드: 댓글은 scan_author_comments()가 서브태스크까지 직접 찾아 처리
         _send_comment_alert(story, story_gid)
     elif subtype == "enum_custom_field_changed":
+        if not HIGH_PRIORITY_ALERTS:
+            return
         _send_priority_field_changed_alert(story, story_gid)
     # 그 외 subtype(담당자 변경, 마감일 변경, 완료 처리 등)은 무시
 
@@ -334,7 +346,140 @@ def _send_priority_field_changed_alert(story: dict, story_gid: str) -> None:
     send_to_all(SOLAPI_TEMPLATE_ID_HIGH_PRIORITY, variables)
 
 
+# ------------------------------------------------------------------
+# 6. [2026-12 추가] 지정 작성자 댓글 스캔 (COMMENT_AUTHOR_GIDS가 있을 때만)
+#    Events API는 프로젝트에 직접 속하지 않은 서브태스크의 댓글을 놓칠 수 있어,
+#    프로젝트 태스크 → 서브태스크(최대 3단계)의 댓글을 직접 확인한다.
+#    상태: state/last_comment_scan.txt(마지막 확인 시각), state/sent_comment_gids.txt(보낸 댓글 id)
+# ------------------------------------------------------------------
+SCAN_STATE_DIR = SYNC_TOKEN_FILE.parent
+SCAN_TIME_FILE = SCAN_STATE_DIR / "last_comment_scan.txt"
+SENT_IDS_FILE = SCAN_STATE_DIR / "sent_comment_gids.txt"
+SCAN_MAX_DEPTH = 3
+SCAN_OVERLAP_MIN = 10          # 실행 경계에서 놓치지 않도록 10분 겹쳐 확인(중복은 sent id로 제거)
+SENT_IDS_KEEP = 500
+COMMENT_TEXT_MAX = 300
+
+
+def _asana_get(path: str, params: dict | None = None) -> dict:
+    last = None
+    for i in range(3):
+        try:
+            resp = requests.get(f"{ASANA_API_BASE}{path}", headers=ASANA_HEADERS, params=params, timeout=20)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                raise requests.exceptions.HTTPError(f"Asana {resp.status_code}")
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                requests.exceptions.HTTPError) as e:
+            last = e
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            if code is not None and 400 <= code < 500 and code != 429:
+                raise
+            if i < 2:
+                import time
+                time.sleep(5 * (i + 1))
+    raise RuntimeError(f"Asana 조회 실패({path}): {last}")
+
+
+def _asana_get_all(path: str, params: dict) -> list:
+    out, offset = [], None
+    while True:
+        p = dict(params, limit=100)
+        if offset:
+            p["offset"] = offset
+        body = _asana_get(path, p)
+        out.extend(body.get("data", []))
+        offset = (body.get("next_page") or {}).get("offset")
+        if not offset:
+            return out
+
+
+def _cut_words(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    sp = cut.rfind(" ")
+    if sp >= limit * 0.5:
+        cut = cut[:sp]
+    return cut.rstrip(" ,·-") + "…"
+
+
+def scan_author_comments() -> None:
+    import datetime as dt
+
+    now = dt.datetime.now(dt.timezone.utc)
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not SCAN_TIME_FILE.exists():
+        # 처음 켤 때는 과거 댓글을 몰아 보내지 않도록 기준 시각만 저장
+        SCAN_TIME_FILE.write_text(now_iso, encoding="utf-8")
+        print("[댓글 스캔] 기준 시각 저장(첫 실행). 다음 실행부터 새 댓글을 확인합니다.")
+        return
+    last = dt.datetime.fromisoformat(SCAN_TIME_FILE.read_text(encoding="utf-8").strip().replace("Z", "+00:00"))
+    since_iso = (last - dt.timedelta(minutes=SCAN_OVERLAP_MIN)).strftime("%Y-%m-%dT%H:%M:%S")
+    sent = [g for g in (SENT_IDS_FILE.read_text(encoding="utf-8").split() if SENT_IDS_FILE.exists() else [])]
+    sent_set = set(sent)
+
+    tasks = _asana_get_all(
+        f"/projects/{ASANA_PROJECT_GID}/tasks",
+        {"opt_fields": "name,permalink_url",
+         "completed_since": (last - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+    )
+    found = {}   # task gid → {"task": {...}, "comments": [story...]}
+    n_nodes = 0
+
+    def check(task: dict, depth: int) -> None:
+        nonlocal n_nodes
+        n_nodes += 1
+        stories = _asana_get_all(f"/tasks/{task['gid']}/stories",
+                                 {"opt_fields": "resource_subtype,text,created_at,created_by.gid,created_by.name"})
+        for s in stories:
+            if (s.get("resource_subtype") == "comment_added" and s.get("text")
+                    and (s.get("created_at") or "") >= since_iso
+                    and (s.get("created_by") or {}).get("gid") in COMMENT_AUTHOR_GIDS
+                    and s.get("gid") not in sent_set):
+                found.setdefault(task["gid"], {"task": task, "comments": []})["comments"].append(s)
+        if depth < SCAN_MAX_DEPTH:
+            for sub in _asana_get_all(f"/tasks/{task['gid']}/subtasks", {"opt_fields": "name,permalink_url"}):
+                check(sub, depth + 1)
+
+    for t in tasks:
+        check(t, 0)
+    print(f"[댓글 스캔] 태스크·서브태스크 {n_nodes}개 확인, 지정 작성자 새 댓글 {sum(len(v['comments']) for v in found.values())}건")
+
+    for task_gid, item in found.items():
+        task, comments = item["task"], sorted(item["comments"], key=lambda s: s.get("created_at", ""))
+        authors = []
+        for s in comments:
+            nm = (s.get("created_by") or {}).get("name", "익명")
+            if nm not in authors:
+                authors.append(nm)
+        if len(comments) == 1:
+            body = _cut_words(comments[0]["text"], COMMENT_TEXT_MAX)
+        else:
+            body = _cut_words("\n".join("· " + c["text"].strip() for c in comments), COMMENT_TEXT_MAX)
+        variables = {
+            "태스크명": (task.get("name") or "")[:50],
+            "작성자": ", ".join(authors),
+            "댓글내용": body,
+            "asana_link": _strip_scheme(task.get("permalink_url") or f"https://app.asana.com/0/0/{task_gid}"),
+        }
+        if LOG_SENSITIVE_DETAILS:
+            print("[지정 작성자 댓글 알림] 발송 변수:", json.dumps(variables, ensure_ascii=False))
+        else:
+            print(f"[지정 작성자 댓글 알림] 발송 (task_gid={task_gid}, 댓글 {len(comments)}건)")
+        send_to_all(SOLAPI_TEMPLATE_ID_COMMENT, variables)
+        sent.extend(c["gid"] for c in comments)
+
+    # 스캔이 끝까지 성공했을 때만 기준 시각·보낸 id를 갱신(중간 오류 시 다음 실행에서 다시 확인)
+    SENT_IDS_FILE.write_text("\n".join(sent[-SENT_IDS_KEEP:]), encoding="utf-8")
+    SCAN_TIME_FILE.write_text(now_iso, encoding="utf-8")
+
+
 def handle_task_added_event(event: dict) -> None:
+    if not HIGH_PRIORITY_ALERTS:
+        return
     task_gid = event.get("resource", {}).get("gid")
     if not task_gid:
         return
@@ -386,3 +531,10 @@ if __name__ == "__main__":
                 handle_task_added_event(event)
         except Exception as e:
             print(f"[이벤트 처리 오류] {event.get('resource', {}).get('gid')}: {e}")
+
+    # [2026-12 추가] 지정 작성자 모드: 서브태스크까지 댓글 직접 확인
+    if COMMENT_AUTHOR_GIDS:
+        try:
+            scan_author_comments()
+        except Exception as e:
+            print(f"[댓글 스캔 오류] {e} — 기준 시각을 갱신하지 않고 다음 실행에서 다시 확인합니다.")
