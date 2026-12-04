@@ -42,6 +42,9 @@ jobs:
           RECIPIENT_PHONES: ${{ secrets.RECIPIENT_PHONES }}
           PRIORITY_FIELD_NAME: ${{ vars.PRIORITY_FIELD_NAME || 'Priority' }}
           PRIORITY_HIGH_VALUE: ${{ vars.PRIORITY_HIGH_VALUE || 'High' }}
+          # 임시 필터(저장소 Settings → Variables). 변수를 지우면 원래 동작(모든 댓글 + High 알림).
+          COMMENT_AUTHOR_GIDS: ${{ vars.COMMENT_AUTHOR_GIDS || '' }}
+          HIGH_PRIORITY_ALERTS: ${{ vars.HIGH_PRIORITY_ALERTS || 'true' }}
           SYNC_TOKEN_FILE: state/.asana_sync_token
           # public 저장소이므로 로그에 태스크명/댓글내용/담당자/전화번호가 찍히지
           # 않도록 기본값(false)을 명시적으로 고정합니다. 절대 true로 바꾸지 마세요.
